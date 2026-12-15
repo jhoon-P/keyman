@@ -111,13 +111,22 @@ export default function App() {
           logs: [...c.logs, { t: now(), tag: tagMap[evt.level] || 'info', label: evt.level, msg: evt.message }].slice(-200)
         }));
       } else if (evt.type === 'done') {
-        setCol((c) => ({
-          ...c,
-          running: false,
-          stopping: false,
-          found: evt.count,
-          logs: [...c.logs, { t: now(), tag: 'ok', label: 'DONE', msg: `${c.status?.stopReason === 'blocked' ? '접근 제한으로 수집 종료' : c.status?.stopReason === 'error' ? '일부 오류로 수집 종료' : c.status?.stopReason === 'stopped' ? '수집 중지' : '수집 완료'} — 총 ${evt.count}건` }].slice(-200)
-        }));
+        setCol((c) => {
+          const reasonText =
+            c.status?.stopReason === 'blocked' ? '접근 제한으로 수집 종료' :
+            c.status?.stopReason === 'error' ? '일부 오류로 수집 종료' :
+            c.status?.stopReason === 'stopped' ? '수집 중지' :
+            c.status?.stopReason === 'page_limit' ? '목록 한도 도달로 수집 종료' :
+            c.status?.stopReason === 'detail_budget' ? '상세 조회 한도 도달로 수집 종료' :
+            '수집 완료'
+          return {
+            ...c,
+            running: false,
+            stopping: false,
+            found: evt.count,
+            logs: [...c.logs, { t: now(), tag: 'ok', label: 'DONE', msg: `${reasonText} — 총 ${evt.count}건` }].slice(-200)
+          }
+        });
         fetchDashboardData();
       }
     });

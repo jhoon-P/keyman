@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { CollectionStartResult, CollectionStatus } from '../shared/collection'
+import type { CollectionStartResult, CollectionStatus, DuplicateMode } from '../shared/collection'
 import type { CompanyTypeCode } from '../shared/companyTypes'
 import type { ExportScope, ExportSummary } from '../shared/export'
 
@@ -31,6 +31,7 @@ const api = {
         company_types?: CompanyTypeCode[]
         max_count?: number
         min_employee?: number
+        duplicate_mode?: DuplicateMode
         exclude_recruitment_agencies?: boolean
         excluded_keywords?: string[]
       }

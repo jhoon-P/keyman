@@ -1,4 +1,4 @@
-import { SourceAdapter, Filters, RunOptions, RawRecord } from './sources/types'
+import { SourceAdapter, Filters, RunOptions, RawRecord, SearchStopReason } from './sources/types'
 import { prefetchDetails } from './prefetchDetails'
 import { TaskPool } from './taskPool'
 import { PageScheduler, PageScheduleState } from './pageScheduler'
@@ -11,7 +11,15 @@ import { excludedKeywordReason } from '../../shared/exclusionKeywords'
 import { normalizePhone, normalizeCompanyName, parseAddress } from './normalize'
 
 import { findDuplicate } from './dedup'
-import { insertRawRecord, upsertCompany, getCompanyById, beginCollectionRun, Company } from '../db/repository'
+import {
+  insertRawRecord,
+  upsertCompany,
+  getCompanyById,
+  beginCollectionRun,
+  getCompanyStateBySourceKey,
+  getRecentEmployeeCountBySourceKey,
+  Company
+} from '../db/repository'
 import { nowKst } from './time'
 import { logger } from '../log/logger'
 import { withRetry, isBlockedResponse, createRequestGate } from './rateLimiter'
@@ -67,7 +75,9 @@ export async function runPipeline(opts: PipelineOptions): Promise<void> {
   const homepageIds = new Set<number>()
   const status: CollectionStatus = {
     sharedWorkers: sharedMode ? sharedWorkers : undefined, sharedActive: 0, detailReserved,
-    phase: 'collecting', saved: 0, detailFailed: 0, detailWorkers, detailActive: 0, detailQueued: 0,
+    phase: 'collecting', saved: 0, scannedPages: 0, maxPages: 0,
+    skippedContacted: 0, skippedExisting: 0, skippedSmall: 0, skippedExcluded: 0,
+    detailFailed: 0, detailWorkers, detailActive: 0, detailQueued: 0,
     detailReady: 0, detailCompleted: 0, homepageWorkers, homepageActive: 0,
     homepageQueued: 0, homepageCompleted: 0, homepageFailed: 0, homepageTimedOut: 0
   }
@@ -119,13 +129,51 @@ export async function runPipeline(opts: PipelineOptions): Promise<void> {
       let errorCount = 0
       let dedupHits = 0
       let endReason = '소스 소진(더 이상 결과 없음)'
+      let adapterStopReason: SearchStopReason | undefined
+      let adapterStopMessage: string | undefined
       try {
         const requestGate = createRequestGate(runOptions.delayMs ?? 500)
+        const preSkipCallbacks: Pick<RunOptions, 'checkPreSkip' | 'onSearchPage' | 'onPreSkip' | 'onSearchStop'> = {
+          checkPreSkip: ref => {
+            if (!ref.source_key) return undefined
+            if (typeof getCompanyStateBySourceKey === 'function') {
+              const state = getCompanyStateBySourceKey(ref.source_key)
+              if (state.contacted) return 'contacted'
+              if (state.exists && filters.duplicate_mode !== 'update') return 'existing'
+            }
+            if (filters.min_employee && typeof getRecentEmployeeCountBySourceKey === 'function') {
+              const recentEmp = getRecentEmployeeCountBySourceKey(ref.source_key, 30)
+              if (recentEmp != null && recentEmp < filters.min_employee) return 'small_employee'
+            }
+            return undefined
+          },
+          onSearchPage: (pageNum, maxPages) => {
+            status.scannedPages = pageNum
+            status.maxPages = maxPages
+            report()
+          },
+          onPreSkip: reason => {
+            if (reason === 'contacted') status.skippedContacted = (status.skippedContacted ?? 0) + 1
+            else if (reason === 'existing') status.skippedExisting = (status.skippedExisting ?? 0) + 1
+            else if (reason === 'small_employee') status.skippedSmall = (status.skippedSmall ?? 0) + 1
+            else status.skippedExcluded = (status.skippedExcluded ?? 0) + 1
+            report()
+          },
+          onSearchStop: (reason, message) => {
+            adapterStopReason = reason
+            adapterStopMessage = message
+            if (reason === 'blocked') {
+              status.stopReason = 'blocked'
+              onEvent({ type: 'blocked', source: adapter.id })
+            }
+          }
+        }
         const sourceOptions: RunOptions = scheduler ? {
           ...adapterOptions,
+          ...preSkipCallbacks,
           beforeRequest: requestSignal => scheduler.schedule({ kind: 'detail', rateKey: adapter.id, intervalMs: runOptions.delayMs ?? 500, signal: requestSignal, usesSlot: false, deferRateUntilRequest: reservedMode, prepareDuringRateWait: reservedMode }, async mark => { await mark() }),
           schedulePage: (_url, run, requestSignal) => scheduler.schedule({ kind: 'detail', rateKey: adapter.id, intervalMs: runOptions.delayMs ?? 500, deferRateUntilRequest: true, prepareDuringRateWait: reservedMode, signal: requestSignal }, run)
-        } : { ...adapterOptions, beforeRequest: requestGate }
+        } : { ...adapterOptions, ...preSkipCallbacks, beforeRequest: requestGate }
         const completedBefore = status.detailCompleted
         const details = prefetchDetails(
           sourceSignal => adapter.search(filters, { ...sourceOptions, signal: sourceSignal }),
@@ -174,6 +222,7 @@ export async function runPipeline(opts: PipelineOptions): Promise<void> {
             const rawId = insertRawRecord({
               source: raw.source,
               source_url: raw.source_url,
+              source_key: raw.source_key,
               raw_json: JSON.stringify(raw),
               collected_at: raw.collected_at
             })
@@ -185,6 +234,8 @@ export async function runPipeline(opts: PipelineOptions): Promise<void> {
               ? recruitmentAgencyReason(raw) : undefined
             if (exclusionReason) {
               skipHeadhunt++
+              status.skippedExcluded = (status.skippedExcluded ?? 0) + 1
+              report()
               logger.collect('INFO', `skip(헤드헌팅/파견): name=${company.company_name} reason=${exclusionReason}`)
               onEvent({ type: 'log', level: 'INFO', message: `제외(헤드헌팅·채용대행): ${company.company_name} (${exclusionReason})` })
               continue
@@ -193,6 +244,8 @@ export async function runPipeline(opts: PipelineOptions): Promise<void> {
             const keywordReason = excludedKeywordReason(raw, filters.excluded_keywords)
             if (keywordReason) {
               skipKeyword++
+              status.skippedExcluded = (status.skippedExcluded ?? 0) + 1
+              report()
               logger.collect('INFO', `skip(제외 키워드): name=${company.company_name} reason=${keywordReason}`)
               onEvent({ type: 'log', level: 'INFO', message: `제외(키워드): ${company.company_name} (${keywordReason})` })
               continue
@@ -201,6 +254,8 @@ export async function runPipeline(opts: PipelineOptions): Promise<void> {
             // 임직원 수 필터: 최소 인원 미만 제외 (사원수가 파악된 경우만 적용)
             if (filters.min_employee && company.employee_count != null && company.employee_count < filters.min_employee) {
               skipEmployee++
+              status.skippedSmall = (status.skippedSmall ?? 0) + 1
+              report()
               logger.collect('INFO', `skip(임직원<${filters.min_employee}): name=${company.company_name} emp=${company.employee_count}`)
               onEvent({ type: 'log', level: 'INFO', message: `제외(임직원 ${company.employee_count}명): ${company.company_name}` })
               continue
@@ -208,6 +263,7 @@ export async function runPipeline(opts: PipelineOptions): Promise<void> {
 
             const dedup = findDuplicate({
               biz_reg_no: company.biz_reg_no,
+              source_key: company.source_key,
               company_name: company.company_name,
               address: company.address,
               main_phone: company.main_phone
@@ -226,8 +282,17 @@ export async function runPipeline(opts: PipelineOptions): Promise<void> {
               const existing = getCompanyById(dedup.existingId)
               if (existing?.contacted) {
                 skipContacted++
+                status.skippedContacted = (status.skippedContacted ?? 0) + 1
+                report()
                 logger.collect('INFO', `skip(연락 완료): id=${existing.id} name=${company.company_name}`)
                 onEvent({ type: 'log', level: 'INFO', message: `제외(연락 완료): ${company.company_name}` })
+                continue
+              }
+              if (filters.duplicate_mode === 'skip') {
+                status.skippedExisting = (status.skippedExisting ?? 0) + 1
+                report()
+                logger.collect('INFO', `skip(기수집): id=${dedup.existingId} name=${company.company_name}`)
+                onEvent({ type: 'log', level: 'INFO', message: `제외(기수집): ${company.company_name}` })
                 continue
               }
               for (const field of ['representative_name', 'address', 'region_sido', 'region_sigungu', 'company_type'] as const) {
@@ -342,6 +407,10 @@ export async function runPipeline(opts: PipelineOptions): Promise<void> {
       }
 
       if (totalSaved >= maxCount) status.stopReason ??= 'limit'
+      else if (!signal.aborted && adapterStopReason) {
+        status.stopReason ??= adapterStopReason
+        if (endReason === '소스 소진(더 이상 결과 없음)' && adapterStopMessage) endReason = adapterStopMessage
+      }
       // 루프 안에서 break 없이 중지된 경우(다음 ref 대기 중 중지 등) 사유 보정
       if (signal.aborted && !endReason.startsWith('사용자')) endReason = '사용자 중지'
 
@@ -426,6 +495,7 @@ function buildCompany(raw: RawRecord, rawId: number): Company {
     homepage_url: raw.homepage_url,
     job_url: raw.job_url || raw.source_url,
     biz_reg_no: raw.biz_reg_no,
+    source_key: raw.source_key,
     departments: raw.departments,
     keyman_candidates: keyman.length ? keyman : undefined,
     field_sources: fieldSources,

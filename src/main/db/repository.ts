@@ -4,6 +4,7 @@ import { join } from 'path'
 import { app } from 'electron'
 import { mkdirSync } from 'fs'
 import { nowKst } from '../core/time'
+import { extractSaraminSourceKey } from '../core/sources/saraminKey'
 import type { ExportHistoryEntry, ExportScope, ExportSummary } from '../../shared/export'
 
 export type PhoneStatus = 'verified' | 'unverified' | 'none'
@@ -12,6 +13,7 @@ export interface RawRecord {
   id?: number
   source: string
   source_url?: string
+  source_key?: string
   raw_json: string
   collected_at?: string
 }
@@ -31,6 +33,7 @@ export interface Company {
   homepage_url?: string
   job_url?: string
   biz_reg_no?: string
+  source_key?: string
   departments?: string[]
   keyman_candidates?: KeymanCandidate[]
   field_sources?: Record<string, FieldSource>
@@ -155,6 +158,48 @@ function applySchema(): void {
   if (!allRows('PRAGMA table_info(companies)').some(column => column.name === 'company_type')) {
     getDb().run('ALTER TABLE companies ADD COLUMN company_type TEXT;')
   }
+  const companyCols = allRows('PRAGMA table_info(companies)')
+  if (!companyCols.some(column => column.name === 'source_key')) {
+    getDb().run('ALTER TABLE companies ADD COLUMN source_key TEXT;')
+  }
+  const rawCols = allRows('PRAGMA table_info(raw_records)')
+  if (!rawCols.some(column => column.name === 'source_key')) {
+    getDb().run('ALTER TABLE raw_records ADD COLUMN source_key TEXT;')
+  }
+  getDb().run(`
+    CREATE INDEX IF NOT EXISTS idx_companies_source_key ON companies(source_key);
+    CREATE INDEX IF NOT EXISTS idx_raw_records_source_key ON raw_records(source_key, id DESC);
+  `)
+  backfillSaraminSourceKeys()
+}
+
+function backfillSaraminSourceKeys(): void {
+  const companyRows = allRows(
+    `SELECT id, field_sources FROM companies WHERE source_key IS NULL AND field_sources IS NOT NULL`
+  )
+  for (const row of companyRows) {
+    try {
+      const fsObj = JSON.parse(String(row.field_sources)) as Record<string, { source?: string; source_url?: string }>
+      const keys = new Set<string>()
+      for (const entry of Object.values(fsObj)) {
+        if (entry?.source !== 'saramin') continue
+        const key = extractSaraminSourceKey(entry.source_url)
+        if (key) keys.add(key)
+      }
+      if (keys.size === 1) {
+        const [onlyKey] = Array.from(keys)
+        runQuery(`UPDATE companies SET source_key = ? WHERE id = ?`, [onlyKey, Number(row.id)])
+      }
+    } catch { /* 잘못된 JSON은 건너뛴다 */ }
+  }
+
+  const rawRows = allRows(
+    `SELECT id, source_url FROM raw_records WHERE source = 'saramin' AND source_key IS NULL AND source_url LIKE '%csn=%'`
+  )
+  for (const row of rawRows) {
+    const key = extractSaraminSourceKey(String(row.source_url ?? ''))
+    if (key) runQuery(`UPDATE raw_records SET source_key = ? WHERE id = ?`, [key, Number(row.id)])
+  }
 }
 
 export function getDb(): Database {
@@ -210,9 +255,9 @@ function getLastInsertId(): number {
 
 export function insertRawRecord(record: Omit<RawRecord, 'id'>): number {
   runQuery(
-    `INSERT INTO raw_records (source, source_url, raw_json, collected_at)
-     VALUES (?, ?, ?, ?)`,
-    [record.source, record.source_url ?? null, record.raw_json, record.collected_at ?? nowKst()]
+    `INSERT INTO raw_records (source, source_url, source_key, raw_json, collected_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    [record.source, record.source_url ?? null, record.source_key ?? null, record.raw_json, record.collected_at ?? nowKst()]
   )
   const id = getLastInsertId()
   persist()
@@ -237,6 +282,7 @@ function rowToCompany(row: Row): Company {
     homepage_url: (row.homepage_url as string) || undefined,
     job_url: (row.job_url as string) || undefined,
     biz_reg_no: (row.biz_reg_no as string) || undefined,
+    source_key: (row.source_key as string) || undefined,
     departments: row.departments ? JSON.parse(row.departments as string) : undefined,
     keyman_candidates: row.keyman_candidates ? JSON.parse(row.keyman_candidates as string) : undefined,
     field_sources: row.field_sources ? JSON.parse(row.field_sources as string) : undefined,
@@ -264,6 +310,7 @@ export function upsertCompany(company: Company): number {
     company.homepage_url ?? null,
     company.job_url ?? null,
     company.biz_reg_no ?? null,
+    company.source_key ?? null,
     company.departments ? JSON.stringify(company.departments) : null,
     company.keyman_candidates ? JSON.stringify(company.keyman_candidates) : null,
     company.field_sources ? JSON.stringify(company.field_sources) : null,
@@ -277,7 +324,7 @@ export function upsertCompany(company: Company): number {
         company_name=?, main_phone=?, phone_status=?,
         representative_name=?, address=?, region_sido=?, region_sigungu=?,
         industry=?, company_type=?, employee_count=?, homepage_url=?, job_url=?,
-        biz_reg_no=?, departments=?, keyman_candidates=?,
+        biz_reg_no=?, source_key=COALESCE(source_key, ?), departments=?, keyman_candidates=?,
         field_sources=?, raw_record_ids=?, collection_run_id=COALESCE(?, collection_run_id), updated_at=?
        WHERE id=?`,
       [...params, company.id]
@@ -288,9 +335,9 @@ export function upsertCompany(company: Company): number {
   runQuery(
     `INSERT INTO companies
       (company_name, main_phone, phone_status, representative_name, address, region_sido, region_sigungu,
-       industry, company_type, employee_count, homepage_url, job_url, biz_reg_no, departments, keyman_candidates,
+       industry, company_type, employee_count, homepage_url, job_url, biz_reg_no, source_key, departments, keyman_candidates,
        field_sources, raw_record_ids, collection_run_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [...params, now]
   )
   const id = getLastInsertId()
@@ -389,4 +436,43 @@ export function getStats(): { total: number; verified: number; unverified: numbe
   const verified = Number(firstRow(`SELECT COUNT(*) as cnt FROM companies WHERE phone_status='verified'`)?.cnt ?? 0)
   const unverified = Number(firstRow(`SELECT COUNT(*) as cnt FROM companies WHERE phone_status='unverified'`)?.cnt ?? 0)
   return { total, verified, unverified }
+}
+
+/** 소스 고유 키로 기존 저장·연락 완료 여부 조회 (중복 행이 있으면 하나라도 연락 완료면 contacted=true). */
+export function getCompanyStateBySourceKey(sourceKey: string): { exists: boolean; contacted: boolean } {
+  const row = firstRow(
+    `SELECT COUNT(*) as cnt, COALESCE(MAX(contacted), 0) as contacted FROM companies WHERE source_key = ?`,
+    [sourceKey]
+  )
+  const cnt = Number(row?.cnt ?? 0)
+  return { exists: cnt > 0, contacted: Number(row?.contacted ?? 0) > 0 }
+}
+
+function parseKstTimestamp(ts: string): number | null {
+  const trimmed = ts.trim()
+  if (!trimmed) return null
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}+09:00`
+    : trimmed
+  const ms = Date.parse(iso)
+  return Number.isFinite(ms) ? ms : null
+}
+
+/** 최근 maxAgeDays일 내 원본 기록에서 확인된 사원수를 반환. 미상·만료·유효하지 않으면 null. */
+export function getRecentEmployeeCountBySourceKey(sourceKey: string, maxAgeDays = 30): number | null {
+  const row = firstRow(
+    `SELECT raw_json, collected_at FROM raw_records WHERE source_key = ? ORDER BY id DESC LIMIT 1`,
+    [sourceKey]
+  )
+  if (!row) return null
+  const collectedMs = parseKstTimestamp(String(row.collected_at ?? ''))
+  const nowMs = parseKstTimestamp(nowKst()) ?? Date.now()
+  if (collectedMs == null || nowMs - collectedMs > maxAgeDays * 86_400_000) return null
+  try {
+    const parsed = JSON.parse(String(row.raw_json ?? '{}')) as { employee_count?: unknown }
+    const count = parsed.employee_count
+    return typeof count === 'number' && Number.isFinite(count) && count > 0 ? count : null
+  } catch {
+    return null
+  }
 }

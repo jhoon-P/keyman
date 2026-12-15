@@ -1,4 +1,4 @@
-import type { CollectionStatus } from '../../../shared/collection';
+import type { CollectionStatus, DuplicateMode } from '../../../shared/collection';
 import React, { useState, useRef, useEffect } from "react";
 import { Icon } from "../components/icons";
 import { Btn, Card, Field, Select, Input, Badge, Checkbox } from "../components/ui";
@@ -44,6 +44,7 @@ export default function Collect({ col, onStart, onStop, onViewRecent }: CollectP
   const [keyword, setKeyword] = useState("");
   const [maxCount, setMaxCount] = useState(100);
   const [minEmployee, setMinEmployee] = useState(50);
+  const [duplicateMode, setDuplicateMode] = useState<DuplicateMode>('skip');
   const [exclusions, setExclusions] = useState(loadExclusions);
   const [exclusionSaveError, setExclusionSaveError] = useState(false);
   const excludedKeywords = parseExclusionKeywords(exclusions.text);
@@ -101,6 +102,14 @@ export default function Collect({ col, onStart, onStop, onViewRecent }: CollectP
 
   const running = col.running;
   const status = col.status;
+  const pageText = status?.scannedPages ? `목록 ${status.scannedPages}${status.maxPages ? `/${status.maxPages}` : ''}페이지 · ` : "";
+  const skipParts = status ? [
+    status.skippedContacted ? `연락완료 ${status.skippedContacted}` : '',
+    status.skippedExisting ? `기수집 ${status.skippedExisting}` : '',
+    status.skippedSmall ? `인원미달 ${status.skippedSmall}` : '',
+    status.skippedExcluded ? `제외 ${status.skippedExcluded}` : ''
+  ].filter(Boolean) : [];
+  const skipText = skipParts.length ? ` · 스킵(${skipParts.join(' · ')})` : "";
   const poolText = status?.sharedWorkers ? `전체 작업 ${status.sharedActive ?? 0}/${status.sharedWorkers} · ` : "";
   const detailText = status ? `상세 조회 ${status.detailActive}개 · 대기 ${status.detailQueued}건` : '';
   const homepageText = status ? `홈페이지 ${status.homepageActive}개 · 대기 ${status.homepageQueued}건 · 보강 완료 ${status.homepageCompleted}건 · 미확보 ${status.homepageFailed + status.homepageTimedOut}` : '';
@@ -108,7 +117,12 @@ export default function Collect({ col, onStart, onStop, onViewRecent }: CollectP
   const progressTarget = col.targetCount ?? maxCount;
   const pct = progressTarget > 0 ? Math.max(0, Math.min(100, Math.round((col.found / progressTarget) * 100))) : 0;
   const progressLabel = running ? col.stopping ? '중지 중' : status?.phase === 'enriching' ? '홈페이지 보강 중' : '수집 중'
-    : status?.stopReason === 'stopped' ? '수집 중지' : status?.stopReason === 'blocked' || status?.stopReason === 'error' ? '수집 종료' : '수집 완료';
+    : status?.stopReason === 'stopped' ? '수집 중지'
+    : status?.stopReason === 'blocked' ? '차단으로 종료'
+    : status?.stopReason === 'error' ? '오류로 종료'
+    : status?.stopReason === 'page_limit' ? '목록 한도 도달'
+    : status?.stopReason === 'detail_budget' ? '상세 한도 도달'
+    : '수집 완료';
   const showProgress = running || col.logs.some(log => log.tag !== 'error');
 
   const handleStart = () => {
@@ -122,8 +136,9 @@ export default function Collect({ col, onStart, onStop, onViewRecent }: CollectP
         region_sub_codes: subCodes.length ? subCodes : undefined,
         industries,
         company_types: companyTypes,
-        max_count: maxCount,
+        max_count: Math.max(1, maxCount),
         min_employee: minEmployee > 0 ? minEmployee : undefined,
+        duplicate_mode: duplicateMode,
         exclude_recruitment_agencies: exclusions.agencies,
         excluded_keywords: excludedKeywords
       },
@@ -217,7 +232,7 @@ export default function Collect({ col, onStart, onStop, onViewRecent }: CollectP
               <Input placeholder="회사명 일부 입력" value={keyword} onChange={(e) => setKeyword(e.target.value)} />
             </Field>
             <Field label="최대 수집 건수">
-              <Input type="number" value={maxCount} onChange={(e) => setMaxCount(+e.target.value || 0)} />
+              <Input type="number" min={1} value={maxCount} onChange={(e) => setMaxCount(Math.max(1, +e.target.value || 1))} />
             </Field>
             <Field label="임직원 수 제한" hint="N인 이상">
               <Input type="number" min={0} value={minEmployee} onChange={(e) => setMinEmployee(+e.target.value || 0)} />
@@ -230,7 +245,8 @@ export default function Collect({ col, onStart, onStop, onViewRecent }: CollectP
                 options={[{ value: 'reserved', label: '상세 우선 수집 (기본)' }, { value: 'staged', label: '기존 수집' }, { value: 'shared', label: '공용 작업자 7개' }]} />
             </Field>
             <Field label="중복 처리">
-              <Select value="자동 병합" options={["자동 병합", "건너뛰기", "모두 유지"]} />
+              <Select value={duplicateMode} onChange={v => setDuplicateMode(v === 'update' ? 'update' : 'skip')}
+                options={[{ value: 'skip', label: '기수집 건너뛰기' }, { value: 'update', label: '기존 업체 갱신' }]} />
             </Field>
           </div>
 
@@ -343,7 +359,7 @@ export default function Collect({ col, onStart, onStop, onViewRecent }: CollectP
         <Card pad={false} style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 320, overflow: "hidden" }}>
           <div style={{ padding: "18px 22px", borderBottom: "1px solid var(--border)" }}>
             <div className="section-label">실행 로그</div>
-            {status && <div className="collect-log-status">{poolText}{detailText} · {homepageText}</div>}
+            {status && <div className="collect-log-status">{pageText}{poolText}{detailText} · {homepageText}{skipText}</div>}
           </div>
           <div style={{ flex: 1, minHeight: 0, padding: 8 }}>
             <div className="console" ref={logRef}>

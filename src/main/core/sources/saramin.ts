@@ -15,8 +15,12 @@ import { SARAMIN_JOB_CAT } from './saraminIndustry'
 import { recruitmentAgencyReason } from '../companyExclusion'
 import { excludedKeywordReason } from '../../../shared/exclusionKeywords'
 import { readSaraminAgencyNotice } from './saraminAgency'
+import { extractSaraminSourceKey } from './saraminKey'
 
 const BASE = 'https://www.saramin.co.kr'
+const MAX_SEARCH_PAGES = 60
+const MIN_LIST_PAGE_DELAY_MS = 2000
+const MIN_DETAIL_BUDGET = 400
 const blockedPages = new WeakSet<Page>()
 
 type CompanyDetail = {
@@ -102,6 +106,7 @@ function buildSearchUrl(filters: Filters, pageNum: number): string {
 
 interface CompanyEntry {
   name: string
+  sourceKey?: string
   companyPageUrl: string | null
   jobPageUrl: string
   industryHint?: string   // 검색 결과에서 보이는 업종 힌트
@@ -114,7 +119,7 @@ interface ExtractResult {
   entries: CompanyEntry[]
   linkCount: number       // 페이지 내 기업 프로필 링크 총수
   emptyNameCount: number  // 이름을 못 읽어 버린 링크 수 (0이 아니면 파싱 누락 의심)
-  pageDupCount: number    // 페이지 내 동일 기업명 중복 (같은 회사의 복수 공고 — 정상)
+  pageDupCount: number    // 페이지 내 동일 기업 중복 (같은 회사의 복수 공고 — 정상)
 }
 
 async function extractCompaniesFromSearchPage(page: Page): Promise<ExtractResult> {
@@ -138,11 +143,19 @@ async function extractCompaniesFromSearchPage(page: Page): Promise<ExtractResult
     corpLinks.forEach(a => {
       const name = (a.textContent || '').replace(/\s+/g, ' ').trim()
       if (!name || name.length < 2) { emptyNameCount++; return }
-      if (seen.has(name)) { pageDupCount++; return }
-      seen.add(name)
 
       const rawHref = a.href || ''
       const companyHref = rawHref.startsWith('http') ? rawHref : base + rawHref
+      let sourceKey: string | undefined
+      try {
+        const csn = new URL(companyHref, base).searchParams.get('csn')?.trim()
+        if (csn) sourceKey = `saramin:${csn}`
+      } catch { /* 잘못된 URL은 이름 기준으로 폴백 */ }
+
+      const dedupKey = sourceKey ?? name
+      if (seen.has(dedupKey)) { pageDupCount++; return }
+      seen.add(dedupKey)
+
       // view-inner-recruit → view (상세 파싱 가능한 기업 프로필 페이지)
       const companyPageUrl = companyHref.replace('view-inner-recruit', 'view')
 
@@ -163,7 +176,7 @@ async function extractCompaniesFromSearchPage(page: Page): Promise<ExtractResult
         .map(el => (el.textContent ?? '').replace(/\s+/g, '').trim())
         .find(text => /^(헤드헌팅|파견[·ㆍ/]도급[·ㆍ/]대행)$/.test(text))
 
-      results.push({ name, companyPageUrl, jobPageUrl, industryHint,
+      results.push({ name, sourceKey, companyPageUrl, jobPageUrl, industryHint,
         recruitment_agency_evidence: agencyBadge ? `사람인 회사 표시: ${agencyBadge}` : undefined })
     })
     return { entries: results, linkCount: corpLinks.length, emptyNameCount, pageDupCount }
@@ -184,6 +197,13 @@ async function parseCompanyPage(page: Page): Promise<CompanyDetail> {
 
     const clean = (el: Element | null) =>
       (el?.textContent ?? '').replace(/\s+/g, ' ').trim()
+    const parseEmployeeCount = (text: string): number | undefined => {
+      if (!text || /\d\s*[~～-]\s*\d/.test(text)) return undefined
+      const m = text.match(/(\d[\d,]*)\s*명/) ?? text.match(/^(\d[\d,]*)$/)
+      if (!m) return undefined
+      const n = parseInt(m[1].replace(/,/g, ''), 10)
+      return Number.isFinite(n) && n > 0 ? n : undefined
+    }
 
     // ── dl 형식: 페이지 전체 dl dt 순회 ──
     document.querySelectorAll('dl dt').forEach(dtEl => {
@@ -208,8 +228,7 @@ async function parseCompanyPage(page: Page): Promise<CompanyDetail> {
       } else if (/주요사업|사업내용|사업분야/.test(dt) && !detail.business_description) {
         detail.business_description = dd
       } else if (/사원수|근로자|직원|임직원/.test(dt) && !detail.employee_count) {
-        const n = dd.replace(/[^0-9]/g, '')
-        if (n) detail.employee_count = parseInt(n, 10)
+        detail.employee_count = parseEmployeeCount(dd)
       } else if (/홈페이지|homepage/i.test(dt) && !detail.homepage_url) {
         const a = ddEl?.querySelector('a') as HTMLAnchorElement | null
         detail.homepage_url = a?.href ?? (dd.startsWith('http') ? dd : undefined)
@@ -236,8 +255,8 @@ async function parseCompanyPage(page: Page): Promise<CompanyDetail> {
       const m = bodyText.match(/(\d[\d,]*)\s*명\s*\n?\s*사원수/)
              ?? bodyText.match(/사원수\s*\n?\s*(\d[\d,]*)\s*명/)
       if (m) {
-        const n = m[1].replace(/,/g, '')
-        if (n) detail.employee_count = parseInt(n, 10)
+        const n = parseInt(m[1].replace(/,/g, ''), 10)
+        if (Number.isFinite(n) && n > 0) detail.employee_count = n
       }
     }
 
@@ -248,8 +267,7 @@ async function parseCompanyPage(page: Page): Promise<CompanyDetail> {
         const td = clean(tr.querySelector('td'))
         if (!th || !td) return
         if (!detail.employee_count && /사원수|근로자|직원|임직원/.test(th)) {
-          const n = td.replace(/[^0-9]/g, '')
-          if (n) detail.employee_count = parseInt(n, 10)
+          detail.employee_count = parseEmployeeCount(td)
         }
         if (!detail.representative_name && /^(대표자(?:명)?|대표이사|대표명|CEO)[:：]?$/i.test(th.replace(/\s/g, ''))) detail.representative_name = td
         if (!detail.address && /주소|소재지/.test(th)) {
@@ -365,21 +383,24 @@ export const saraminAdapter: SourceAdapter = {
 
   async *search(filters: Filters, opts: RunOptions): AsyncIterable<CompanyRef> {
     const page = await newPage(opts.signal)
-    const maxCount = filters.max_count ?? 200
-    // 저장 기준 중단은 파이프라인이 담당한다(필터 탈락분을 고려해야 하므로).
-    // 여기 상한은 필터 탈락률이 극단적일 때 무한 크롤을 막는 안전장치일 뿐이다.
-    const yieldCap = Math.max(maxCount * 3, 60)
+    const maxCount = Math.max(1, filters.max_count ?? 200)
+    // 목록 사전 스킵을 통과해 실제 상세 조회로 넘기는 후보 예산(목록 스캔은 별도 페이지 상한 적용).
+    const detailBudget = Math.max(MIN_DETAIL_BUDGET, maxCount * 2)
     let yielded = 0
     let pageNum = 1
-    const seenNames = new Set<string>()
+    const seenKeys = new Set<string>()
 
-    // 수지 검증용 누계: links = 기업 + 이름누락 + 페이지내중복 / 기업 = yield + 페이지간중복 + 제외
+    // 수지 검증용 누계:
+    //   links = 기업 + 이름누락 + 페이지내중복
+    //   기업  = yield + 페이지간중복 + 제외(헤드헌팅) + 제외(키워드) + 사전스킵
     let sumLinks = 0
     let sumCompanies = 0
     let sumEmptyName = 0
     let sumPageDup = 0
     let sumCrossDup = 0
     let sumExcluded = 0
+    let sumExcludedKeyword = 0
+    let sumPreSkipped = 0
     // 소비자(파이프라인)가 먼저 끊으면 finally만 실행되므로 이 값이 기본 사유가 된다
     let endReason = '소비자 중단(최대 저장 건수 도달 또는 사용자 중지)'
 
@@ -391,8 +412,8 @@ export const saraminAdapter: SourceAdapter = {
         await page.waitForFunction(() => document.body && document.body.innerHTML.length > 1000, { timeout: 10000 })
       } catch { /* 무시 */ }
 
-
-      while (yielded < yieldCap && !opts.signal?.aborted) {
+      while (yielded < detailBudget && pageNum <= MAX_SEARCH_PAGES && !opts.signal?.aborted) {
+        opts.onSearchPage?.(pageNum, MAX_SEARCH_PAGES)
         const url = buildSearchUrl(filters, pageNum)
         // 지역·업종 필터가 실제 요청에 실렸는지 사후 확인할 수 있도록 URL을 함께 남긴다
         logger.collect('INFO', `saramin search page=${pageNum} url=${url}`)
@@ -403,6 +424,7 @@ export const saraminAdapter: SourceAdapter = {
           endReason = `차단 감지(page=${pageNum})`
           logger.collect('WARN', 'saramin: 차단 감지 — 검색 중단')
           opts.onLog?.('WARN', '사람인 차단 감지 — 수집이 중단되었습니다. 잠시 후 다시 시도하세요.')
+          opts.onSearchStop?.('blocked', endReason)
           break
         }
 
@@ -416,64 +438,100 @@ export const saraminAdapter: SourceAdapter = {
             endReason = `차단 감지(page=${pageNum} 재시도)`
             logger.collect('WARN', 'saramin: 차단 감지 — 검색 중단')
             opts.onLog?.('WARN', '사람인 차단 감지 — 수집이 중단되었습니다. 잠시 후 다시 시도하세요.')
+            opts.onSearchStop?.('blocked', endReason)
             break
           }
           if (ext.entries.length === 0) {
             endReason = `빈 페이지(재시도 후에도 0건, page=${pageNum})`
             logger.collect('INFO', `saramin: page=${pageNum} 재시도에도 0건 — 종료`)
+            opts.onSearchStop?.('exhausted', endReason)
             break
           }
-        }
-
-        let crossDup = 0
-        let excluded = 0
-        for (const c of ext.entries) {
-          if (yielded >= yieldCap || opts.signal?.aborted) break
-          if (seenNames.has(c.name)) { crossDup++; continue }
-          seenNames.add(c.name)
-
-          // 이름 또는 검색 결과 업종 힌트로 헤드헌팅 업체 조기 제외
-          const exclusionReason = filters.exclude_recruitment_agencies !== false
-            ? recruitmentAgencyReason({ company_name: c.name, industry: c.industryHint,
-              recruitment_agency_evidence: c.recruitment_agency_evidence }) : undefined
-          if (exclusionReason) {
-            excluded++
-            logger.collect('INFO', `saramin: 제외(헤드헌팅/파견) name=${c.name} reason=${exclusionReason}`)
-            opts.onLog?.('INFO', `제외(헤드헌팅·채용대행): ${c.name} (${exclusionReason})`)
-            continue
-          }
-
-          yield {
-            source: 'saramin',
-            id: c.name,
-            name: c.name,
-            detail_url: c.companyPageUrl ?? c.jobPageUrl,
-            job_url: c.jobPageUrl,
-            recruitment_agency_evidence: c.recruitment_agency_evidence
-          }
-          yielded++
         }
 
         sumLinks += ext.linkCount
         sumCompanies += ext.entries.length
         sumEmptyName += ext.emptyNameCount
         sumPageDup += ext.pageDupCount
-        sumCrossDup += crossDup
-        sumExcluded += excluded
+
+        let crossDup = 0
+        let excluded = 0
+        let excludedKeyword = 0
+        let preSkipped = 0
+        for (const c of ext.entries) {
+          if (yielded >= detailBudget || opts.signal?.aborted) break
+          const dedupKey = c.sourceKey ?? c.name
+          if (seenKeys.has(dedupKey)) { crossDup++; sumCrossDup++; continue }
+          seenKeys.add(dedupKey)
+
+          // 1) 이름 또는 검색 결과 업종 힌트로 헤드헌팅 업체 조기 제외
+          const exclusionReason = filters.exclude_recruitment_agencies !== false
+            ? recruitmentAgencyReason({ company_name: c.name, industry: c.industryHint,
+              recruitment_agency_evidence: c.recruitment_agency_evidence }) : undefined
+          if (exclusionReason) {
+            excluded++
+            sumExcluded++
+            opts.onPreSkip?.('agency')
+            logger.collect('INFO', `saramin: 제외(헤드헌팅/파견) name=${c.name} reason=${exclusionReason}`)
+            opts.onLog?.('INFO', `제외(헤드헌팅·채용대행): ${c.name} (${exclusionReason})`)
+            continue
+          }
+
+          // 2) 회사명·목록 업종 힌트 기준 제외 키워드 조기 제외
+          const keywordReason = excludedKeywordReason(
+            { company_name: c.name, industry: c.industryHint },
+            filters.excluded_keywords
+          )
+          if (keywordReason) {
+            excludedKeyword++
+            sumExcludedKeyword++
+            opts.onPreSkip?.('keyword')
+            logger.collect('INFO', `saramin: 사전제외(키워드) name=${c.name} reason=${keywordReason}`)
+            continue
+          }
+
+          const ref: CompanyRef = {
+            source: 'saramin',
+            id: c.sourceKey ?? c.name,
+            source_key: c.sourceKey,
+            name: c.name,
+            detail_url: c.companyPageUrl ?? c.jobPageUrl,
+            job_url: c.jobPageUrl,
+            recruitment_agency_evidence: c.recruitment_agency_evidence
+          }
+
+          // 3) DB 기반 사전 스킵 (연락 완료 · 기수집 · 최근 30일 내 사원수 미달)
+          const preSkipReason = opts.checkPreSkip?.(ref)
+          if (preSkipReason) {
+            preSkipped++
+            sumPreSkipped++
+            opts.onPreSkip?.(preSkipReason)
+            logger.collect('DEBUG', `saramin: 사전스킵(${preSkipReason}) name=${c.name} key=${c.sourceKey ?? '-'}`)
+            continue
+          }
+
+          yield ref
+          yielded++
+        }
 
         logger.collect('INFO',
           `saramin: page=${pageNum} links=${ext.linkCount} 기업=${ext.entries.length}` +
           ` 이름누락=${ext.emptyNameCount} 페이지내중복=${ext.pageDupCount}` +
-          ` 페이지간중복=${crossDup} 제외=${excluded} 누적yield=${yielded}`)
-        opts.onLog?.('INFO', `사람인 ${pageNum}페이지: 기업 ${ext.entries.length}개 (누적 ${yielded}개 전달)`)
+          ` 페이지간중복=${crossDup} 제외(헤드헌팅)=${excluded} 제외(키워드)=${excludedKeyword}` +
+          ` 사전스킵=${preSkipped} 누적yield=${yielded}/${detailBudget}`)
+        opts.onLog?.('INFO',
+          `사람인 ${pageNum}페이지: 기업 ${ext.entries.length}개` +
+          (preSkipped > 0 ? ` (사전스킵 ${preSkipped}개)` : '') +
+          ` · 상세 후보 누적 ${yielded}/${detailBudget}개`)
 
-        if (yielded >= yieldCap) {
-          endReason = `안전 상한 도달(yield=${yielded}, cap=${yieldCap})`
+        if (yielded >= detailBudget) {
+          endReason = `상세 조회 한도 도달(후보 ${yielded}/${detailBudget}건)`
+          opts.onSearchStop?.('detail_budget', endReason)
           break
         }
 
         const hasNext = await page.evaluate((pNum: number) => {
-          // 1. PageBox 내의 버튼/링크 확인 (사람인 최신 구조)
+          // 1. PageBox / pagination 내부의 다음 페이지 번호 확인
           const pageButtons = Array.from(document.querySelectorAll('.PageBox button, .PageBox a, .pagination a'))
           const nextExists = pageButtons.some(el => {
             const p = el.getAttribute('page') || el.textContent?.trim()
@@ -481,31 +539,40 @@ export const saraminAdapter: SourceAdapter = {
           })
           if (nextExists) return true
 
-          // 2. '다음' 버튼이나 특정 텍스트 확인
-          const nextBtn = document.querySelector('.btn_next, .next, [class*="Next"]')
-          if (nextBtn) return true
-
-          // 3. URL 패턴 확인 (기존 방식 보완)
-          const allLinks = Array.from(document.querySelectorAll('a[href*="page="]'))
-          return allLinks.some(a => (a as HTMLAnchorElement).href.includes('page=' + (pNum + 1)))
+          // 2. PageBox / pagination 내부의 활성화된 '다음' 묶음 버튼만 확인 (배너 슬라이더 .next 오탐 방지)
+          const nextBtn = document.querySelector(
+            '.PageBox .BtnNext:not([disabled]):not(.disabled), .PageBox .btn_next:not([disabled]):not(.disabled), .pagination .btn_next:not([disabled]):not(.disabled)'
+          )
+          return !!nextBtn
         }, pageNum)
         if (!hasNext) {
           endReason = `마지막 페이지(page=${pageNum})`
           logger.collect('INFO', `saramin: No more pages after ${pageNum}`)
+          opts.onSearchStop?.('exhausted', endReason)
+          break
+        }
+
+        if (pageNum >= MAX_SEARCH_PAGES) {
+          endReason = `목록 페이지 한도 도달(${MAX_SEARCH_PAGES}페이지)`
+          logger.collect('INFO', `saramin: reached page limit ${MAX_SEARCH_PAGES}`)
+          opts.onSearchStop?.('page_limit', endReason)
           break
         }
 
         pageNum++
-        await sleep((opts.delayMs ?? 3000) + Math.random() * 500, opts.signal)
+        // 목록 페이징은 사전 스킵으로 상세 조회 없이 연속 이동할 수 있으므로 최소 2초 고정 간격 유지
+        await sleep(Math.max(opts.delayMs ?? 0, MIN_LIST_PAGE_DELAY_MS) + Math.random() * 500, opts.signal)
       }
     } finally {
-      // 수지 요약 — 이 한 줄로 누락 여부를 산식으로 검증한다:
-      //   links = 기업 + 이름누락 + 페이지내중복,  기업 = yield + 페이지간중복 + 제외
+      // 수지 요약 — 누락 여부 산식 검증:
+      //   links = 기업 + 이름누락 + 페이지내중복
+      //   기업  = yield + 페이지간중복 + 제외(헤드헌팅) + 제외(키워드) + 사전스킵
       logger.collect('INFO',
         `saramin 검색 종료: pages=${pageNum} links=${sumLinks} 기업=${sumCompanies}` +
         ` yield=${yielded} 이름누락=${sumEmptyName} 페이지내중복=${sumPageDup}` +
-        ` 페이지간중복=${sumCrossDup} 제외(헤드헌팅)=${sumExcluded} 사유=${endReason}`)
-      opts.onLog?.('INFO', `사람인 검색 종료 — ${endReason} (${pageNum}페이지, 기업 ${sumCompanies}개 발견)`)
+        ` 페이지간중복=${sumCrossDup} 제외(헤드헌팅)=${sumExcluded} 제외(키워드)=${sumExcludedKeyword}` +
+        ` 사전스킵=${sumPreSkipped} 사유=${endReason}`)
+      opts.onLog?.('INFO', `사람인 검색 종료 — ${endReason} (${pageNum}페이지, 기업 ${sumCompanies}개 확인, 사전스킵 ${sumPreSkipped}개)`)
       await page.close()
     }
   },
@@ -590,11 +657,12 @@ export const saraminAdapter: SourceAdapter = {
     if (profile.companyUrl) profile = await readProfile(profile.companyUrl, true, profile.url)
     if (profile.blocked) return blockedRaw()
     const detail = profile.detail
+    const sourceKey = ref.source_key ?? extractSaraminSourceKey(ref.detail_url) ?? extractSaraminSourceKey(profile.url)
     detail.recruitment_agency_evidence = initialNotice ?? detail.recruitment_agency_evidence
     const excluded = opts.filters?.exclude_recruitment_agencies !== false && recruitmentAgencyReason({ company_name: ref.name, ...detail })
     const tooSmall = opts.filters?.min_employee && detail.employee_count != null && detail.employee_count < opts.filters.min_employee
     const excludedKeyword = excludedKeywordReason({ company_name: ref.name, ...detail }, opts.filters?.excluded_keywords)
-    if (excluded || tooSmall || excludedKeyword) return makeRaw(ref.name, ref.detail_url, detail, now, ref.job_url)
+    if (excluded || tooSmall || excludedKeyword) return makeRaw(ref.name, ref.detail_url, detail, now, ref.job_url, sourceKey)
 
     let sourceUrl = profile.url
     if (!detail.main_phone && ref.job_url && ref.job_url !== ref.detail_url) {
@@ -609,14 +677,15 @@ export const saraminAdapter: SourceAdapter = {
       }
     }
     logger.collect('DEBUG', `saramin: detail name=${ref.name} phone=${detail.main_phone ?? '-'} addr=${detail.address?.slice(0, 20) ?? '-'} emp=${detail.employee_count ?? '-'}`)
-    return makeRaw(ref.name, sourceUrl, detail, now, ref.job_url)
+    return makeRaw(ref.name, sourceUrl, detail, now, ref.job_url, sourceKey)
   }
 }
 
-function makeRaw(name: string, url: string, detail: CompanyDetail, now: string, jobUrl?: string): RawRecord {
+function makeRaw(name: string, url: string, detail: CompanyDetail, now: string, jobUrl?: string, sourceKey?: string): RawRecord {
   return {
     source: 'saramin',
     source_url: url,
+    source_key: sourceKey,
     job_url: jobUrl,
     company_name: name,
     main_phone: detail.main_phone,
@@ -628,6 +697,7 @@ function makeRaw(name: string, url: string, detail: CompanyDetail, now: string, 
     recruitment_agency_evidence: detail.recruitment_agency_evidence,
     employee_count: detail.employee_count,
     homepage_url: detail.homepage_url,
+    biz_reg_no: detail.biz_reg_no,
     departments: detail.departments,
     collected_at: now
   }

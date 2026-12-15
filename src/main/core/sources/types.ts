@@ -1,4 +1,8 @@
 import type { CompanyTypeCode } from '../../../shared/companyTypes'
+import type { DuplicateMode } from '../../../shared/collection'
+
+export type PreSkipReason = 'contacted' | 'existing' | 'small_employee'
+export type SearchStopReason = 'exhausted' | 'page_limit' | 'detail_budget' | 'blocked'
 
 export interface Filters {
   keyword?: string            // 회사명/공고 텍스트 검색
@@ -10,6 +14,7 @@ export interface Filters {
   company_types?: CompanyTypeCode[] // 사람인 기업형태 다중 선택. 미지정·빈 배열은 전체
   max_count?: number
   min_employee?: number       // 최소 임직원 수 (이 값 이상만 수집)
+  duplicate_mode?: DuplicateMode // 기본 'skip': 기수집 기업 목록 사전 스킵 / 'update': 기존 미연락 기업 재조회·갱신
   exclude_recruitment_agencies?: boolean // 기본 true: 헤드헌팅·채용대행·인력파견 제외
   excluded_keywords?: string[] // 기본 부동산·컨설팅·고용알선. 빈 배열은 키워드 제외 해제
 }
@@ -28,6 +33,14 @@ export interface RunOptions {
   signal?: AbortSignal
   beforeRequest?: (signal?: AbortSignal) => Promise<void>
   runId: string
+  /** 목록 단계 사전 스킵 판정 콜백 (어댑터가 DB를 직접 참조하지 않도록 주입) */
+  checkPreSkip?: (ref: CompanyRef) => PreSkipReason | undefined
+  /** 목록 페이지 진행 보고 */
+  onSearchPage?: (pageNum: number, maxPages: number) => void
+  /** 목록 단계 사전 스킵/제외 집계 보고 */
+  onPreSkip?: (reason: PreSkipReason | 'agency' | 'keyword') => void
+  /** 어댑터가 자체 조건으로 검색을 종료할 때만 호출 (소비자 중단 시 호출 금지) */
+  onSearchStop?: (reason: SearchStopReason, message: string) => void
   /** 어댑터 → UI 로그 전달 (차단 감지 등 사용자가 봐야 하는 이벤트) */
   onLog?: (level: 'INFO' | 'WARN' | 'ERROR', message: string) => void
 }
@@ -35,6 +48,7 @@ export interface RunOptions {
 export interface CompanyRef {
   source: string
   id: string          // 소스 내 고유 ID
+  source_key?: string // 표준 소스 기업 식별자 (예: saramin:<csn>)
   name: string
   detail_url: string
   job_url?: string    // 채용공고 URL (전화번호 보조 추출용)
@@ -44,6 +58,7 @@ export interface CompanyRef {
 export interface RawRecord {
   source: string
   source_url: string        // 상세 정보를 파싱한 URL (기업 프로필 등)
+  source_key?: string       // 표준 소스 기업 식별자 (예: saramin:<csn>)
   job_url?: string          // 원본 채용공고 URL
   company_name: string
   main_phone?: string

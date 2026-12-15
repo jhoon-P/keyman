@@ -26,6 +26,7 @@ jobs:
       - run: node scripts/test-shared-scheduler.js
       - run: node scripts/test-parallel-collection.js
       - run: node scripts/test-contacted-recollection.js
+      - run: node scripts/test-source-key-preskip.js
       - run: node scripts/test-exclusion-keywords.js
       - run: node scripts/test-homepage-budget.js
       - run: node scripts/test-company-exclusion.js

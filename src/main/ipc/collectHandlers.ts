@@ -4,7 +4,7 @@ import { runPipeline, abortPipeline, PipelineEvent } from '../core/pipeline'
 import { getPublicCollectionStatus } from '../core/collectionPolicy'
 import { ADAPTERS } from '../core/sources/registry'
 import { logger } from '../log/logger'
-import type { CollectionStartResult } from '../../shared/collection'
+import type { CollectionStartResult, DuplicateMode } from '../../shared/collection'
 import type { CompanyTypeCode } from '../../shared/companyTypes'
 
 export function registerCollectHandlers(win: BrowserWindow, checkForUpdates: () => void): void {
@@ -21,6 +21,7 @@ export function registerCollectHandlers(win: BrowserWindow, checkForUpdates: () 
       company_types?: CompanyTypeCode[]
       max_count?: number
       min_employee?: number
+      duplicate_mode?: DuplicateMode
       exclude_recruitment_agencies?: boolean
       excluded_keywords?: string[]
     }
@@ -29,6 +30,9 @@ export function registerCollectHandlers(win: BrowserWindow, checkForUpdates: () 
     if (collecting) return { ok: false, error: '수집 또는 보강이 진행 중입니다.' }
     const sources = ADAPTERS.filter(a => payload.sourceIds.includes(a.id))
     if (!sources.length) return { ok: false, error: '선택된 소스가 없습니다.' }
+    if (payload.filters.max_count != null && (!Number.isFinite(payload.filters.max_count) || payload.filters.max_count < 1)) {
+      return { ok: false, error: '최대 수집 건수는 1건 이상 입력해야 합니다.' }
+    }
 
     collecting = true
     const policyStatus = __LOCAL_COLLECTION__ ? 'allowed' : await getPublicCollectionStatus()

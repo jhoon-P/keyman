@@ -1,0 +1,66 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install chromium
+      - run: npx tsc --noEmit -p tsconfig.node.json
+      - run: npx tsc --noEmit -p tsconfig.web.json --composite false
+      - run: node scripts/test-detail-prefetch.js
+      - run: node scripts/test-shared-scheduler.js
+      - run: node scripts/test-parallel-collection.js
+      - run: node scripts/test-contacted-recollection.js
+      - run: node scripts/test-source-key-preskip.js
+      - run: node scripts/test-exclusion-keywords.js
+      - run: node scripts/test-homepage-budget.js
+      - run: node scripts/test-company-exclusion.js
+      - run: node scripts/test-export.js
+      - run: npm run build
+      - run: node scripts/test-data-pagination.js
+      - run: node scripts/test-exclusion-keywords-ui.js
+      - run: node node_modules/electron-builder/cli.js --win --publish never
+      - run: node scripts/smoke-package.js dist/win-unpacked/key.exe
+      - name: Verify release assets
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($pkgVer -ne $ver) { throw "Tag $tag does not match package.json version $pkgVer" }
+          foreach ($f in @("dist/key-setup-$ver.exe", "dist/key-setup-$ver.exe.blockmap", "dist/latest.yml")) {
+            if (!(Test-Path $f)) { throw "Missing release asset: $f" }
+          }
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          $notesFile = "docs/releases/$tag.md"
+          $assets = @(
+            "dist/key-setup-$ver.exe",
+            "dist/key-setup-$ver.exe.blockmap",
+            "dist/latest.yml"
+          )
+          if (Test-Path $notesFile) {
+            gh release create $tag @assets --title $tag --notes-file $notesFile
+          } else {
+            gh release create $tag @assets --title $tag --generate-notes
+          }

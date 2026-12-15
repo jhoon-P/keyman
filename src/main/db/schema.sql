@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS raw_records (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   source      TEXT NOT NULL,
   source_url  TEXT,
+  source_key  TEXT,
   raw_json    TEXT NOT NULL,
   collected_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -20,6 +21,7 @@ CREATE TABLE IF NOT EXISTS companies (
   employee_count   INTEGER,
   homepage_url     TEXT,
   biz_reg_no       TEXT,
+  source_key       TEXT,
   departments      TEXT,        -- JSON array of string
   keyman_candidates TEXT,       -- JSON array of {name,title,phone?,source}
   field_sources    TEXT,        -- JSON: {fieldName: {source, source_url, collected_at}}
@@ -31,4 +33,6 @@ CREATE TABLE IF NOT EXISTS companies (
 CREATE INDEX IF NOT EXISTS idx_companies_name ON companies(company_name);
 CREATE INDEX IF NOT EXISTS idx_companies_biz_reg_no ON companies(biz_reg_no);
 CREATE INDEX IF NOT EXISTS idx_companies_phone ON companies(main_phone);
+CREATE INDEX IF NOT EXISTS idx_companies_source_key ON companies(source_key);
 CREATE INDEX IF NOT EXISTS idx_raw_records_source ON raw_records(source);
+CREATE INDEX IF NOT EXISTS idx_raw_records_source_key ON raw_records(source_key, id DESC);
